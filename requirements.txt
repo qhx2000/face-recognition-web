@@ -1,0 +1,2 @@
+# 可选：装了就走百度官方 SDK AipFace；不装也能跑（app.py 内置等价 REST 调用）
+baidu-aip>=4.0
