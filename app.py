@@ -98,23 +98,69 @@ def parse_bvid(s):
     m = re.search(r'BV[0-9A-Za-z]{10}', s)
     return m.group(0) if m else ''
 
+def _bvid_from_err(e):
+    """HTTPError 里也可能藏着 BV：412 风控页的最终 URL（geturl）就是视频页地址，
+    302 的 Location 头也是。之前 except 直接丢掉，才导致短链在云服务器上解析失败。"""
+    try:
+        bvid = parse_bvid(e.geturl() or '')
+        if bvid:
+            return bvid
+    except Exception:
+        pass
+    try:
+        bvid = parse_bvid((e.headers or {}).get('Location') or '')
+        if bvid:
+            return bvid
+    except Exception:
+        pass
+    try:
+        body = e.read().decode('utf-8', errors='ignore') if hasattr(e, 'read') else ''
+        return parse_bvid(body)
+    except Exception:
+        return ''
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None  # 不跟随跳转，只拿 302 的 Location 头
+
 def resolve_bvid(s):
-    """先直接抠 BV；是 b23.tv 短链就跟随跳转到真实链接再抠。"""
+    """先直接抠 BV；是 b23.tv 短链就解析跳转。云服务器 IP 常被 B 站视频页拦成 412，
+    但 302 跳转目标本身就含 BV，所以三路都从 Location / 最终 URL 里抠，不只看正文。"""
     bvid = parse_bvid(s)
     if bvid:
         return bvid
-    if 'b23.tv' in (s or ''):
+    if 'b23.tv' not in (s or ''):
+        return ''
+    url = s.strip()
+    # 第1路：不跟随跳转，直接读 302 的 Location 头（最稳，根本不碰视频页）
+    try:
+        opener = urllib.request.build_opener(_NoRedirect)
+        req = urllib.request.Request(url, headers=HEADERS, method='HEAD')
         try:
-            req = urllib.request.Request(s.strip(), headers=HEADERS, method='HEAD')
+            with opener.open(req, timeout=10) as resp:
+                bvid = parse_bvid(resp.geturl())
+                if bvid:
+                    return bvid
+        except urllib.error.HTTPError as e:
+            bvid = _bvid_from_err(e)
+            if bvid:
+                return bvid
+    except Exception:
+        pass
+    # 第2路：跟随跳转拿最终 URL（视频页 412 也不怕，geturl 里就有 BV）
+    for method in ('HEAD', 'GET'):
+        try:
+            req = urllib.request.Request(url, headers=HEADERS, method=method)
             with urllib.request.urlopen(req, timeout=10) as resp:
-                return parse_bvid(resp.geturl())
+                bvid = parse_bvid(resp.geturl())
+                if bvid:
+                    return bvid
+        except urllib.error.HTTPError as e:
+            bvid = _bvid_from_err(e)
+            if bvid:
+                return bvid
         except Exception:
-            try:
-                req = urllib.request.Request(s.strip(), headers=HEADERS)
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    return parse_bvid(resp.geturl())
-            except Exception:
-                return ''
+            continue
     return ''
 
 def is_meaningful(t):
