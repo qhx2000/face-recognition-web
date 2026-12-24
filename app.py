@@ -689,6 +689,16 @@ async function checkStatus(){
     document.getElementById('modeBadge').textContent = mine ? '已用你填的百度密钥 · 百度接口分析' : (j.baidu_configured ? '服务器已配百度密钥 · 百度接口分析' : '未填密钥 · 本地词典法分析（可点“设置百度密钥”提高准确率）');
   } catch(e){ document.getElementById('modeBadge').textContent = '本地词典法分析'; }
 }
+async function readJson(r){
+  // SnapDeploy 免费容器休眠时，平台会替它返回一张唤醒页（HTML），而不是我们服务的 JSON。
+  // 直接 r.json() 就会报 Unexpected token '<'。先看内容，HTML 就报一句人话。
+  const text = await r.text();
+  const ct = (r.headers.get('content-type') || '');
+  if(!ct.includes('json')){
+    throw new Error('服务器正在唤醒（免费容器休眠后第一次访问会这样），请刷新页面，等 1 分钟左右再点一次“开始分析”。');
+  }
+  return JSON.parse(text);
+}
 async function start(){
   const url = document.getElementById('url').value.trim();
   if(!url){ alert('先粘贴 B 站链接或 BV 号'); return; }
@@ -698,9 +708,21 @@ async function start(){
   document.getElementById('progressWrap').style.display = 'block';
   document.getElementById('log').textContent = '正在提交…';
   try {
-    const r = await fetch('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({url, sample_n: parseInt(document.getElementById('sample').value), keys: getKeys()})});
-    const j = await r.json();
+    let j;
+    try {
+      const r = await fetch('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({url, sample_n: parseInt(document.getElementById('sample').value), keys: getKeys()})});
+      j = await readJson(r);
+    } catch(e) {
+      // 唤醒页导致的失败：等 5 秒自动重试一次，容器这会儿一般已经醒了
+      if(e.message.indexOf('正在唤醒') >= 0){
+        document.getElementById('log').textContent = '服务器正在唤醒，5 秒后自动重试一次…';
+        await new Promise(res => setTimeout(res, 5000));
+        const r2 = await fetch('/api/analyze', {method:'POST', headers:{'Content-Type':'application/json'},
+          body: JSON.stringify({url, sample_n: parseInt(document.getElementById('sample').value), keys: getKeys()})});
+        j = await readJson(r2);
+      } else { throw e; }
+    }
     if(!j.ok) throw new Error(j.error || '提交失败');
     jobId = j.job_id;
     document.getElementById('csvBtn').onclick = () => { window.open('/api/csv?id='+jobId, '_blank'); };
@@ -715,7 +737,15 @@ async function start(){
 function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 async function poll(){
   if(!jobId) return;
-  const r = await fetch('/api/job?id='+jobId); const j = await r.json();
+  let j;
+  try {
+    const r = await fetch('/api/job?id='+jobId); j = await readJson(r);
+  } catch(e) {
+    clearInterval(timer);
+    document.getElementById('err').style.display='block';
+    document.getElementById('err').textContent = e.message;
+    document.getElementById('go').disabled=false; return;
+  }
   if(!j.ok){ clearInterval(timer); document.getElementById('err').style.display='block'; document.getElementById('err').textContent=j.error; document.getElementById('go').disabled=false; return; }
   const job = j.job;
   document.getElementById('bar').style.width = job.progress + '%';
